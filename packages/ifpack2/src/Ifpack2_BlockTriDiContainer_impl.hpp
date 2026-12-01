@@ -49,8 +49,7 @@
 #include <memory>
 #include <cstdint>
 #include <algorithm>
-#include <tuple>
-#include <utility>
+#include <type_traits>
 
 #include "Ifpack2_BlockHelper.hpp"
 #include "Ifpack2_BlockComputeResidualVector.hpp"
@@ -2338,13 +2337,14 @@ void performSymbolicPhase(const Teuchos::RCP<const typename BlockHelperDetails::
       // Execution space instance for filling R concurrently with the factorization (see performNumericPhase).
       if (BlockHelperDetails::is_device<execution_space>::value)
         packed_amd.fill_exec = Kokkos::Experimental::partition_space(execution_space(), 1)[0];
-      BlockHelperDetails::buildPackedAmDGraph<MatrixType>(packed_amd.owned, interf, amd.rowptr, amd.A_colindsub,
-                                                          local_graph_rowptr, local_graph_colidx, col2row, lclrow2idx,
-                                                          num_pack_rows, blocksize, hasBlockCrsMatrix);
+      using packed_residual_type = BlockHelperDetails::PackedResidual<MatrixType>;
+      packed_residual_type::buildGraph(packed_amd.owned, interf, amd.rowptr, amd.A_colindsub,
+                                       local_graph_rowptr, local_graph_colidx, col2row, lclrow2idx,
+                                       num_pack_rows, blocksize, hasBlockCrsMatrix);
       if (overlap_communication_and_computation)
-        BlockHelperDetails::buildPackedAmDGraph<MatrixType>(packed_amd.remote, interf, amd.rowptr_remote, amd.A_colindsub_remote,
-                                                            local_graph_rowptr, local_graph_colidx, col2row, lclrow2idx,
-                                                            num_pack_rows, blocksize, hasBlockCrsMatrix);
+        packed_residual_type::buildGraph(packed_amd.remote, interf, amd.rowptr_remote, amd.A_colindsub_remote,
+                                         local_graph_rowptr, local_graph_colidx, col2row, lclrow2idx,
+                                         num_pack_rows, blocksize, hasBlockCrsMatrix);
       else
         packed_amd.remote = typename BlockHelperDetails::PackedAmD<MatrixType>::Graph();
 
@@ -2386,138 +2386,109 @@ void performSymbolicPhase(const Teuchos::RCP<const typename BlockHelperDetails::
 ///
 /// Kokkos::LaunchBounds for the BTD factorization (ExtractAndFactorizeSubLineTag)
 /// and single vector solve (SolveTridiags::SingleVectorFunctor) kernels, tuned
-/// empirically per block size and per architecture (Laplace3D, one line per part).
+/// empirically per block size and per architecture (Laplace3D, one line per part):
+///  - factorize: for the factorization kernel.
+///  - solve: for the solve kernel, for small problems (latency bound: all teams
+///    are resident at once).
+///  - solve_large: for the solve kernel, for large problems (several waves of
+///    teams, so occupancy matters most). useLargeSolve() decides which to use.
+/// Block sizes without a specialized solve kernel (see SolveTridiags) use the
+/// generic kernel with the LaunchBounds of their block size. The primary
+/// template (backends, architectures and block sizes that are not tuned) uses
+/// the Kokkos default everywhere.
 ///
-/// BTDLaunchBoundsTuning<ExecSpace> provides:
-///  - FactorizeVariants, SolveVariants, GenericSolveVariants: std::tuple of the
-///    LaunchBounds types in use. Index 0 is always LaunchBounds<0, 0> (Kokkos
-///    default). Every variant listed is instantiated, so list only used ones.
-///  - factorize(bs), solve(bs), genericSolve(bs): the index of the variant to use
-///    for a block size. solve() is for the solve kernels specialized on the
-///    block size (selected at compile time); genericSolve() is for the generic
-///    (B == 0) solve kernel and the runtime block sizes it handles.
-///  - solveLarge(bs) and useLargeSolve(exec, bs, team_threads, num_teams): the
-///    specialized solve kernels may have a second variant for large problems.
-///    solve(bs) is then tuned for small, latency bound problems (all teams are
-///    resident at once), and solveLarge(bs) for large problems that need several
-///    waves of teams, where occupancy matters most; useLargeSolve() picks one at
-///    runtime. When solveLarge(bs) == solve(bs), only one variant is instantiated.
-/// The primary template (all backends/architectures that are not tuned) always
-/// uses the Kokkos default.
-///
-template <typename ExecSpace>
-struct BTDLaunchBoundsTuning {
-  using FactorizeVariants    = std::tuple<Kokkos::LaunchBounds<0, 0>>;
-  using SolveVariants        = std::tuple<Kokkos::LaunchBounds<0, 0>>;
-  using GenericSolveVariants = std::tuple<Kokkos::LaunchBounds<0, 0>>;
-  static constexpr int factorize(const int) { return 0; }
-  static constexpr int solve(const int) { return 0; }
-  static constexpr int solveLarge(const int) { return 0; }
-  static constexpr int genericSolve(const int) { return 0; }
-  static bool useLargeSolve(const ExecSpace &, const int, const int, const int) { return false; }
+template <typename ExecSpace, int BlockSize>
+struct BTDLaunchBounds {
+  using factorize   = Kokkos::LaunchBounds<0, 0>;
+  using solve       = Kokkos::LaunchBounds<0, 0>;
+  using solve_large = solve;
+  static bool useLargeSolve(const ExecSpace &, const int /* team_threads */, const int /* num_teams */) { return false; }
 };
 
 #if defined(KOKKOS_ENABLE_CUDA) && defined(KOKKOS_ARCH_HOPPER)
-/// H100. Both kernels are limited by register-constrained occupancy, so capping
-/// the registers per thread can be a large win when the problem is large enough
-/// to need several waves of teams, at the cost of some spilling (which makes
-/// small, latency bound problems slower). These caps favor large problems.
-///
-/// nvcc derives the register cap from LaunchBounds<maxT, minB> per SM
-/// sub-partition, so only a few discrete caps are reachable (named below by the
-/// cap). maxT is always >= the largest team (320 threads) these kernels use.
+/// H100: LaunchBounds that cap the registers per thread at Regs. nvcc derives
+/// the cap from LaunchBounds<maxT, minB> per SM sub-partition, so only a few
+/// caps are reachable. maxT is always >= the largest team (320 threads) used
+/// by the BTD kernels. Regs = 0: no cap (Kokkos default).
+template <int Regs>
+struct H100RegCapLaunchBounds;
 template <>
-struct BTDLaunchBoundsTuning<Kokkos::Cuda> {
-  using Default = Kokkos::LaunchBounds<0, 0>;
-  using Regs128 = Kokkos::LaunchBounds<512, 1>;
-  using Regs96  = Kokkos::LaunchBounds<640, 1>;
-  using Regs72  = Kokkos::LaunchBounds<800, 1>;
-  using Regs64  = Kokkos::LaunchBounds<1024, 1>;
-  using Regs56  = Kokkos::LaunchBounds<576, 2>;
-  using Regs48  = Kokkos::LaunchBounds<640, 2>;
-  using Regs32  = Kokkos::LaunchBounds<800, 2>;
+struct H100RegCapLaunchBounds<0> { using type = Kokkos::LaunchBounds<0, 0>; };
+template <>
+struct H100RegCapLaunchBounds<128> { using type = Kokkos::LaunchBounds<512, 1>; };
+template <>
+struct H100RegCapLaunchBounds<96> { using type = Kokkos::LaunchBounds<640, 1>; };
+template <>
+struct H100RegCapLaunchBounds<72> { using type = Kokkos::LaunchBounds<800, 1>; };
+template <>
+struct H100RegCapLaunchBounds<64> { using type = Kokkos::LaunchBounds<1024, 1>; };
+template <>
+struct H100RegCapLaunchBounds<56> { using type = Kokkos::LaunchBounds<576, 2>; };
+template <>
+struct H100RegCapLaunchBounds<48> { using type = Kokkos::LaunchBounds<640, 2>; };
+template <>
+struct H100RegCapLaunchBounds<32> { using type = Kokkos::LaunchBounds<800, 2>; };
 
-  using FactorizeVariants = std::tuple<Default, Regs72, Regs64>;
-  static constexpr int factorize(const int bs) {
-    if (bs == 10 || bs == 11) return 2;
-    if (bs >= 13 && bs <= 16) return 1;
-    if (bs >= 17 && bs <= 19) return 2;
-    return 0;
-  }
-  // Small (latency bound) problems: register caps only add spills, except that
-  // a loose cap of 128 helps the small block sizes. Large problems: tight caps
-  // for occupancy, which more than pays for the spills. The small variants all
-  // have explicit caps, so their occupancy is known (see useLargeSolve).
-  using SolveVariants = std::tuple<Default, Regs128, Regs96, Regs72, Regs56, Regs32>;
-  static constexpr int solve(const int bs) {
-    if (bs >= 13 && bs <= 16) return 2;
-    if (bs >= 3 && bs <= 19) return 1;
-    return 0;
-  }
-  static constexpr int solveLarge(const int bs) {
-    if (bs >= 10 && bs <= 12) return 3;
-    if (bs >= 13 && bs <= 16) return 4;
-    if (bs >= 17 && bs <= 19) return 5;
-    return solve(bs);
-  }
-  // Use the large variant when the small one can't have all teams resident.
-  static bool useLargeSolve(const Kokkos::Cuda &exec, const int bs, const int team_threads, const int num_teams) {
-    if (solve(bs) == solveLarge(bs)) return false;
-    const int regs = solve(bs) == 2 ? 96 : 128;  // cap of the small variant
-    // Registers are allocated per warp, from each of the 4 SM sub-partitions
-    // (16K 32-bit registers each).
-    const int warps_per_sm   = 4 * (16384 / (32 * regs));
-    const int warps_per_team = (team_threads + 31) / 32;
-    const int teams_per_sm   = std::min(32, warps_per_sm / warps_per_team);
-    return num_teams > teams_per_sm * exec.cuda_device_prop().multiProcessorCount;
-  }
-  // The generic kernel uses fewer registers (nothing is unrolled).
-  using GenericSolveVariants = std::tuple<Default, Regs128, Regs96, Regs48>;
-  static constexpr int genericSolve(const int bs) {
-    if (bs >= 3 && bs <= 7) return 1;
-    if (bs >= 8 && bs <= 9) return 2;
-    if (bs >= 14 && bs <= 15) return 3;
-    return 0;
+/// H100. Both kernels are limited by register-constrained occupancy. Capping
+/// the registers per thread is a large win for problems large enough to need
+/// several waves of teams, despite some spilling; for small, latency bound
+/// problems the spills only make it slower, so the solve has a variant for each.
+template <int BlockSize>
+struct BTDLaunchBounds<Kokkos::Cuda, BlockSize> {
+ private:
+  static constexpr bool in(const int lo, const int hi) { return lo <= BlockSize && BlockSize <= hi; }
+
+  // Register caps per thread (0: no cap)
+  static constexpr int factorize_regs = in(13, 16)                ? 72
+                                        : in(10, 11) || in(17, 19) ? 64
+                                                                   : 0;
+  // Block sizes 4, 8, 9, 14 and 15 use the generic solve kernel, which needs
+  // fewer registers than the specialized ones.
+  static constexpr int solve_regs = in(14, 15)                ? 48
+                                    : in(8, 9) || in(13, 16) ? 96
+                                    : in(3, 19)              ? 128
+                                                             : 0;
+  static constexpr int solve_large_regs = in(10, 12)                          ? 72
+                                          : BlockSize == 13 || BlockSize == 16 ? 56
+                                          : in(17, 19)                         ? 32
+                                                                               : solve_regs;
+
+ public:
+  using factorize   = typename H100RegCapLaunchBounds<factorize_regs>::type;
+  using solve       = typename H100RegCapLaunchBounds<solve_regs>::type;
+  using solve_large = typename H100RegCapLaunchBounds<solve_large_regs>::type;
+
+  // Use solve_large when the teams don't all fit at once with solve.
+  static bool useLargeSolve(const Kokkos::Cuda &exec, const int team_threads, const int num_teams) {
+    if constexpr (solve_large_regs == solve_regs) {
+      return false;
+    } else {
+      // Registers are allocated per warp, from each of the 4 SM sub-partitions
+      // (16K 32-bit registers each).
+      const int warps_per_sm   = 4 * (16384 / (32 * solve_regs));
+      const int warps_per_team = (team_threads + 31) / 32;
+      const int teams_per_sm   = std::min(32, warps_per_sm / warps_per_team);
+      return num_teams > teams_per_sm * exec.cuda_device_prop().multiProcessorCount;
+    }
   }
 };
 #endif
 
 #if defined(KOKKOS_ENABLE_HIP) && defined(KOKKOS_ARCH_AMD_GFX942_APU)
 /// MI300A. LaunchBounds made no significant difference to the factorization,
-/// and none to the solve for most block sizes, at either problem size tested
-/// (128x48x48 and 128x96x96; both are latency bound on MI300A). For the block
-/// sizes below, a larger register budget than the default (1024 threads/block)
-/// speeds up the solve by about 10-18%.
-template <>
-struct BTDLaunchBoundsTuning<Kokkos::HIP> {
-  using Default  = Kokkos::LaunchBounds<0, 0>;
-  using MoreRegs = Kokkos::LaunchBounds<512, 1>;
-
-  using FactorizeVariants = std::tuple<Default>;
-  static constexpr int factorize(const int) { return 0; }
-  using SolveVariants = std::tuple<Default, MoreRegs>;
-  static constexpr int solve(const int bs) {
-    return (bs == 5 || bs == 6 || bs == 7 || bs == 16 || bs == 18) ? 1 : 0;
-  }
-  static constexpr int solveLarge(const int bs) { return solve(bs); }
-  static bool useLargeSolve(const Kokkos::HIP &, const int, const int, const int) { return false; }
-  using GenericSolveVariants = std::tuple<Default>;
-  static constexpr int genericSolve(const int) { return 0; }
+/// or to the solve for most block sizes, at either problem size tested
+/// (128x48x48 and 128x96x96, both latency bound on MI300A). For the block
+/// sizes below, a larger register budget than the default (1024 threads per
+/// block) speeds up the solve by about 10-18%.
+template <int BlockSize>
+struct BTDLaunchBounds<Kokkos::HIP, BlockSize> {
+  using factorize   = Kokkos::LaunchBounds<0, 0>;
+  using solve       = std::conditional_t<BlockSize == 5 || BlockSize == 6 || BlockSize == 7 || BlockSize == 16 || BlockSize == 18,
+                                         Kokkos::LaunchBounds<512, 1>, Kokkos::LaunchBounds<0, 0>>;
+  using solve_large = solve;
+  static bool useLargeSolve(const Kokkos::HIP &, const int /* team_threads */, const int /* num_teams */) { return false; }
 };
 #endif
-
-/// Call f(LaunchBounds()) with the i-th LaunchBounds type of the tuple Variants.
-template <typename Variants, typename F, std::size_t... I>
-void withLaunchBoundsVariantImpl(const int i, const F &f, std::index_sequence<I...>) {
-  ((i == int(I) ? (f(std::tuple_element_t<I, Variants>()), 0) : 0), ...);
-}
-template <typename Variants, typename F>
-void withLaunchBoundsVariant(const int i, const F &f) {
-  constexpr int n = std::tuple_size_v<Variants>;
-  TEUCHOS_TEST_FOR_EXCEPTION(i < 0 || i >= n, std::logic_error,
-                             "Ifpack2::BlockTriDiContainer: invalid LaunchBounds variant " << i);
-  withLaunchBoundsVariantImpl<Variants>(i, f, std::make_index_sequence<n>());
-}
 
 ///
 /// numeric phase, initialize the preconditioner
@@ -3157,14 +3128,11 @@ struct ExtractAndFactorizeTridiags {
 
   bool hasBlockCrsMatrix;
 
-  // If active, the factorization kernels also copy the (owned) values of
-  // R = A - tridiag(A) into the packed representation (see PackedAmDCopier).
+  // If active, the fused block Jacobi factorization kernel also copies the
+  // (owned) values of R = A - tridiag(A) into the packed representation.
   BlockHelperDetails::PackedAmDCopier<MatrixType> copier;
 
  public:
-  // Make the factorization kernels also fill the owned part of packed R.
-  void setPackedAmDCopier(const BlockHelperDetails::PackedAmDCopier<MatrixType> &copier_) { copier = copier_; }
-
   ExtractAndFactorizeTridiags(const BlockTridiags<MatrixType> &btdm_,
                               const BlockHelperDetails::PartInterface<MatrixType> &interf_,
                               const Teuchos::RCP<const row_matrix_type> &A_,
@@ -3835,15 +3803,52 @@ struct ExtractAndFactorizeTridiags {
     }
   }
 
-  void run() {
-    run([]() {});
+  // Launch (without fencing) the factorization of the sub lines, with the
+  // LaunchBounds tuned for block size BlockSize.
+  template <int BlockSize>
+  void launchSubLineFactorization(const local_ordinal_type team_size, const local_ordinal_type per_team_scratch) {
+    using launch_bounds = typename BTDLaunchBounds<execution_space, BlockSize>::factorize;
+    Kokkos::TeamPolicy<execution_space, ExtractAndFactorizeSubLineTag, launch_bounds>
+        policy(packindices_sub.extent(0), team_size, vector_loop_size);
+    policy.set_scratch_size(ScratchLevel, Kokkos::PerTeam(per_team_scratch));
+    Kokkos::parallel_for("ExtractAndFactorize::TeamPolicy::run<ExtractAndFactorizeSubLineTag>",
+                         policy, *this);
   }
 
-  // after_launch() is called right after the main factorization kernel is
-  // launched (before it is fenced): it can launch independent work in other
-  // execution space instances, to run concurrently with the factorization.
-  template <typename AfterLaunch>
-  void run(const AfterLaunch &after_launch) {
+  void launchSubLineFactorization(const local_ordinal_type team_size, const local_ordinal_type per_team_scratch) {
+    switch (blocksize) {
+      case 3: launchSubLineFactorization<3>(team_size, per_team_scratch); break;
+      case 4: launchSubLineFactorization<4>(team_size, per_team_scratch); break;
+      case 5: launchSubLineFactorization<5>(team_size, per_team_scratch); break;
+      case 6: launchSubLineFactorization<6>(team_size, per_team_scratch); break;
+      case 7: launchSubLineFactorization<7>(team_size, per_team_scratch); break;
+      case 8: launchSubLineFactorization<8>(team_size, per_team_scratch); break;
+      case 9: launchSubLineFactorization<9>(team_size, per_team_scratch); break;
+      case 10: launchSubLineFactorization<10>(team_size, per_team_scratch); break;
+      case 11: launchSubLineFactorization<11>(team_size, per_team_scratch); break;
+      case 12: launchSubLineFactorization<12>(team_size, per_team_scratch); break;
+      case 13: launchSubLineFactorization<13>(team_size, per_team_scratch); break;
+      case 14: launchSubLineFactorization<14>(team_size, per_team_scratch); break;
+      case 15: launchSubLineFactorization<15>(team_size, per_team_scratch); break;
+      case 16: launchSubLineFactorization<16>(team_size, per_team_scratch); break;
+      case 17: launchSubLineFactorization<17>(team_size, per_team_scratch); break;
+      case 18: launchSubLineFactorization<18>(team_size, per_team_scratch); break;
+      case 19: launchSubLineFactorization<19>(team_size, per_team_scratch); break;
+      default: launchSubLineFactorization<0>(team_size, per_team_scratch); break;
+    }
+  }
+
+  // Extract and factorize the block tridiags, and fill packed R (both owned
+  // and remote parts) from A.
+  //
+  // R is filled by a separate kernel, launched in another execution space
+  // instance right after the factorization kernel, so that it runs in the
+  // resources the factorization leaves unused (its occupancy is register
+  // limited). Copying R inside the factorization kernel instead was tried: it
+  // raises the kernel's register use, which lowers its occupancy and makes it
+  // much slower. Launching the fill before the factorization gave no gain.
+  void run(const BlockHelperDetails::PackedAmD<MatrixType> &packed_amd) {
+    using packed_residual_type = BlockHelperDetails::PackedResidual<MatrixType>;
     IFPACK2_BLOCKTRIDICONTAINER_PROFILER_REGION_BEGIN;
     const local_ordinal_type team_size =
         ExtractAndFactorizeTridiagsDefaultModeAndAlgo<typename execution_space::memory_space>::
@@ -3859,15 +3864,9 @@ struct ExtractAndFactorizeTridiags {
       const local_ordinal_type n_parts = part2packrowidx0_sub.extent(0);
       writeBTDValuesToFile(n_parts, scalar_values, "before.mm");
 
-      using tuning = BTDLaunchBoundsTuning<execution_space>;
-      withLaunchBoundsVariant<typename tuning::FactorizeVariants>(tuning::factorize(blocksize), [&](auto launch_bounds) {
-        Kokkos::TeamPolicy<execution_space, ExtractAndFactorizeSubLineTag, decltype(launch_bounds)>
-            policy(packindices_sub.extent(0), team_size, vector_loop_size);
-        policy.set_scratch_size(ScratchLevel, Kokkos::PerTeam(per_team_scratch));
-        Kokkos::parallel_for("ExtractAndFactorize::TeamPolicy::run<ExtractAndFactorizeSubLineTag>",
-                             policy, *this);
-      });
-      after_launch();
+      launchSubLineFactorization(team_size, per_team_scratch);
+      packed_residual_type::fillValues(packed_amd.owned, A_values, A_point_rowptr, blocksize, hasBlockCrsMatrix, packed_amd.fill_exec);
+      packed_residual_type::fillValues(packed_amd.remote, A_values, A_point_rowptr, blocksize, hasBlockCrsMatrix, packed_amd.fill_exec);
       execution_space().fence();
 
       writeBTDValuesToFile(n_parts, scalar_values, "after.mm");
@@ -3958,11 +3957,20 @@ struct ExtractAndFactorizeTridiags {
       }
     }
 
+    packed_amd.fill_exec.fence();
     IFPACK2_BLOCKTRIDICONTAINER_PROFILER_REGION_END;
   }
 
-  void run_fused_jacobi() {
+  // Extract and invert the diagonal blocks, and fill packed R from A. The
+  // factorization kernel copies the owned part of R itself (it is latency
+  // bound and has many teams, so this hides the copy); the remote part (only
+  // with overlapped communication) is filled by a separate kernel.
+  void run_fused_jacobi(const BlockHelperDetails::PackedAmD<MatrixType> &packed_amd) {
     IFPACK2_BLOCKTRIDICONTAINER_PROFILER_REGION_BEGIN;
+    copier = BlockHelperDetails::PackedAmDCopier<MatrixType>(packed_amd.owned, A_values, A_point_rowptr,
+                                                             packed_amd.num_pack_rows, blocksize, hasBlockCrsMatrix);
+    BlockHelperDetails::PackedResidual<MatrixType>::fillValues(packed_amd.remote, A_values, A_point_rowptr, blocksize,
+                                                               hasBlockCrsMatrix, execution_space());
     const local_ordinal_type team_size =
         ExtractAndFactorizeTridiagsDefaultModeAndAlgo<typename execution_space::memory_space>::
             recommended_team_size(blocksize, half_vector_length, 1);
@@ -4016,59 +4024,22 @@ void performNumericPhase(const Teuchos::RCP<const typename BlockHelperDetails::I
 
   int max_scratch = team_policy_type::scratch_size_max(0);
 
-  // Gather the values of R = A - D into its packed representation, and
-  // extract and factorize the tridiagonal blocks.
-  //  - Fused block Jacobi: the factorization kernel copies the owned part of R
-  //    itself (it is latency bound and has many teams, so this hides the copy).
-  //  - Otherwise: R is filled by a separate kernel, launched in another
-  //    execution space instance right after the factorization kernel, so that
-  //    it runs in the resources the factorization leaves unused (its occupancy
-  //    is register limited). Copying R inside the factorization kernel instead
-  //    was tried: it raises the kernel's register use, which lowers its
-  //    occupancy and makes it much slower. Launching the fill before the
-  //    factorization (in another instance) gave no gain.
-  // The remote part of R (only with overlapped communication) is always
-  // filled by a separate kernel.
-  const auto numeric = [&](const auto &A_values, const auto &A_point_rowptr) {
-    const bool is_block_crs = packed_amd.is_block_crs;
-    BlockHelperDetails::PackedAmDCopier<MatrixType> copier;
-    if (use_fused_jacobi) {
-      copier = BlockHelperDetails::PackedAmDCopier<MatrixType>(packed_amd.owned, A_values, A_point_rowptr,
-                                                               packed_amd.num_pack_rows, packed_amd.blocksize, is_block_crs);
-      BlockHelperDetails::fillPackedAmDValues<MatrixType>(packed_amd.remote, A_values, A_point_rowptr, packed_amd.blocksize, is_block_crs, execution_space());
-    }
-    const auto launch_fill = [&]() {
-      BlockHelperDetails::fillPackedAmDValues<MatrixType>(packed_amd.owned, A_values, A_point_rowptr, packed_amd.blocksize, is_block_crs, packed_amd.fill_exec);
-      BlockHelperDetails::fillPackedAmDValues<MatrixType>(packed_amd.remote, A_values, A_point_rowptr, packed_amd.blocksize, is_block_crs, packed_amd.fill_exec);
-    };
-    if (scratch_required < max_scratch) {
-      // Can use level 0 scratch
-      ExtractAndFactorizeTridiags<MatrixType, 0> function(btdm, interf, A, G, tiny);
-      function.setPackedAmDCopier(copier);
-      if (!use_fused_jacobi)
-        function.run(launch_fill);
-      else
-        function.run_fused_jacobi();
-    } else {
-      // Not enough level 0 scratch, so fall back to level 1
-      ExtractAndFactorizeTridiags<MatrixType, 1> function(btdm, interf, A, G, tiny);
-      function.setPackedAmDCopier(copier);
-      if (!use_fused_jacobi)
-        function.run(launch_fill);
-      else
-        function.run_fused_jacobi();
-    }
-    packed_amd.fill_exec.fence();
-  };
-  if (packed_amd.is_block_crs) {
-    using block_crs_matrix_type = typename impl_type::tpetra_block_crs_matrix_type;
-    auto A_bcrs                 = Teuchos::rcp_dynamic_cast<const block_crs_matrix_type>(A, true);
-    const Kokkos::View<size_t *, typename impl_type::node_device_type> no_rowptr;
-    numeric(A_bcrs->getValuesDevice(), no_rowptr);
+  // Extract and factorize the tridiagonal blocks, and gather the values of
+  // R = A - D into its packed representation.
+  if (scratch_required < max_scratch) {
+    // Can use level 0 scratch
+    ExtractAndFactorizeTridiags<MatrixType, 0> function(btdm, interf, A, G, tiny);
+    if (!use_fused_jacobi)
+      function.run(packed_amd);
+    else
+      function.run_fused_jacobi(packed_amd);
   } else {
-    using crs_matrix_type = typename impl_type::tpetra_crs_matrix_type;
-    auto A_crs            = Teuchos::rcp_dynamic_cast<const crs_matrix_type>(A, true);
-    numeric(A_crs->getLocalValuesDevice(Tpetra::Access::ReadOnly), A_crs->getCrsGraph()->getLocalGraphDevice().row_map);
+    // Not enough level 0 scratch, so fall back to level 1
+    ExtractAndFactorizeTridiags<MatrixType, 1> function(btdm, interf, A, G, tiny);
+    if (!use_fused_jacobi)
+      function.run(packed_amd);
+    else
+      function.run_fused_jacobi(packed_amd);
   }
 
   IFPACK2_BLOCKHELPER_TIMER_FENCE(typename BlockHelperDetails::ImplType<MatrixType>::execution_space)
@@ -5262,35 +5233,44 @@ struct SolveTridiags {
     });
   }
 
-  // Launch SingleVectorFunctor<B, 0> (level 0 scratch), with the tuned
-  // LaunchBounds (see BTDLaunchBoundsTuning). For a fixed block size B they're
-  // chosen at compile time (between a small and large problem variant at
-  // runtime, if there are two); for the generic kernel (B == 0), at runtime.
+  // Launch SingleVectorFunctor<B, 0> (level 0 scratch) with the given LaunchBounds.
+  template <int B, typename LaunchBounds>
+  void launchSingleVectorWith(const local_ordinal_type team_size, const int per_team_scratch) const {
+    Kokkos::TeamPolicy<execution_space, LaunchBounds> policy(packptr.extent(0) - 1, team_size, vector_loop_size);
+    policy.set_scratch_size(0, Kokkos::PerTeam(per_team_scratch));
+    Kokkos::parallel_for("SolveTridiags::TeamPolicy::run<SingleVector,0>", policy, SingleVectorFunctor<B, 0>(*this));
+  }
+
+  // Launch SingleVectorFunctor<B, 0>, with the LaunchBounds tuned for block
+  // size BlockSize (see BTDLaunchBounds).
+  template <int B, int BlockSize>
+  void launchSingleVector(const local_ordinal_type team_size, const int per_team_scratch) const {
+    using launch_bounds = BTDLaunchBounds<execution_space, BlockSize>;
+    const int num_teams = packptr.extent(0) - 1;
+    if (launch_bounds::useLargeSolve(execution_space(), team_size * vector_loop_size, num_teams))
+      launchSingleVectorWith<B, typename launch_bounds::solve_large>(team_size, per_team_scratch);
+    else
+      launchSingleVectorWith<B, typename launch_bounds::solve>(team_size, per_team_scratch);
+  }
+
+  // The kernel specialized for block size B uses the LaunchBounds of B. The
+  // generic kernel (B == 0) uses those of the block size it solves for; the
+  // tuned block sizes it handles are those without a specialized kernel.
   template <int B>
   void launchSingleVector(const local_ordinal_type team_size, const int per_team_scratch,
                           const local_ordinal_type blocksize) const {
-    const auto launch = [&](auto launch_bounds) {
-      Kokkos::TeamPolicy<execution_space, decltype(launch_bounds)>
-          policy(packptr.extent(0) - 1, team_size, vector_loop_size);
-      policy.set_scratch_size(0, Kokkos::PerTeam(per_team_scratch));
-      Kokkos::parallel_for("SolveTridiags::TeamPolicy::run<SingleVector,0>",
-                           policy, SingleVectorFunctor<B, 0>(*this));
-    };
-    using tuning = BTDLaunchBoundsTuning<execution_space>;
     if constexpr (B != 0) {
-      using variants        = typename tuning::SolveVariants;
-      constexpr int i_small = tuning::solve(B);
-      constexpr int i_large = tuning::solveLarge(B);
-      if constexpr (i_large != i_small) {
-        const int num_teams = packptr.extent(0) - 1;
-        if (tuning::useLargeSolve(execution_space(), B, team_size * vector_loop_size, num_teams)) {
-          launch(std::tuple_element_t<i_large, variants>());
-          return;
-        }
+      launchSingleVector<B, B>(team_size, per_team_scratch);
+    } else {
+      switch (blocksize) {
+        case 4: launchSingleVector<0, 4>(team_size, per_team_scratch); break;
+        case 8: launchSingleVector<0, 8>(team_size, per_team_scratch); break;
+        case 9: launchSingleVector<0, 9>(team_size, per_team_scratch); break;
+        case 14: launchSingleVector<0, 14>(team_size, per_team_scratch); break;
+        case 15: launchSingleVector<0, 15>(team_size, per_team_scratch); break;
+        default: launchSingleVector<0, 0>(team_size, per_team_scratch); break;
       }
-      launch(std::tuple_element_t<i_small, variants>());
-    } else
-      withLaunchBoundsVariant<typename tuning::GenericSolveVariants>(tuning::genericSolve(blocksize), launch);
+    }
   }
 
   // Solve the packed tridiags in place, then update the packed iterate Y with
@@ -5487,8 +5467,7 @@ int applyInverseJacobi(  // importer
   using tpetra_multivector_type         = typename impl_type::tpetra_multivector_type;
   using impl_scalar_type_1d_view        = typename impl_type::impl_scalar_type_1d_view;
   using impl_scalar_type_2d_view_tpetra = typename impl_type::impl_scalar_type_2d_view_tpetra;
-  using packed_mv_type                  = BlockHelperDetails::PackedMultiVector<MatrixType>;
-  using packed_mv_view                  = typename packed_mv_type::view_type;
+  using packed_mv_view                  = typename BlockHelperDetails::PackedMultiVector<MatrixType>::view_type;
   using packed_residual_type            = BlockHelperDetails::PackedResidual<MatrixType>;
   using btdm_mv_view                    = typename packed_residual_type::btdm_mv_type;
   using packed_source_type              = typename AsyncableImport<MatrixType>::PackedSource;
@@ -5580,11 +5559,11 @@ int applyInverseJacobi(  // importer
   const auto &lid2packed = packed_amd.lid2packed;
 
   // pack the right hand side and the initial iterate
-  packed_mv_type::pack(packed_b, XX, lid2packed);
+  packed_residual_type::pack(packed_b, XX, lid2packed);
   if (is_y_zero) {
     if (!use_fused_jacobi_kernel) Kokkos::deep_copy(packed_y, impl_scalar_type(0));
   } else {
-    packed_mv_type::pack(packed_y, YY, lid2packed);
+    packed_residual_type::pack(packed_y, YY, lid2packed);
   }
 
   SolveTridiags<MatrixType> solve_tridiags(interf, btdm, pmv,
@@ -5618,7 +5597,7 @@ int applyInverseJacobi(  // importer
     } else if (is_seq_method_requested) {
       // SEQ METHOD IS TESTING ONLY
       // y := x - R y, with the unpacked residual, then pmv := y(lclrow)
-      packed_mv_type::unpack(YY, packed_y, lid2packed);
+      packed_residual_type::unpack(YY, packed_y, lid2packed);
       Z.doImport(Y, *tpetra_importer, Tpetra::REPLACE);
       auto A_crs  = Teuchos::rcp_dynamic_cast<const typename impl_type::tpetra_crs_matrix_type>(A);
       auto A_bcrs = Teuchos::rcp_dynamic_cast<const typename impl_type::tpetra_block_crs_matrix_type>(A);
@@ -5683,7 +5662,7 @@ int applyInverseJacobi(  // importer
   }
 
   // y(lclrow) := packed y
-  packed_mv_type::unpack(YY, packed_y, lid2packed);
+  packed_residual_type::unpack(YY, packed_y, lid2packed);
 
   // sqrt the norms for the caller's use.
   if (is_norm_manager_active) norm_manager.finalize();
